@@ -34,8 +34,13 @@
         <docker.image.name>fapi-pep-rs-ob</docker.image.name>
         <docker.resources.directory>${project.build.directory}/generated-config</docker.resources.directory>
         <docker.lib.directory>${project.build.directory}/generated-lib</docker.lib.directory>
-        <!-- Base image — the Core RS image already contains IG, BouncyCastle and core RS config -->
-        <docker.ig-fapi-pep-rs-image>gcr.io/forgerock-io/ig-fapi-pep-rs/docker-build:latest</docker.ig-fapi-pep-rs-image>
+        <!--
+            Base image — the Core RS image already contains IG, BouncyCastle and core RS config.
+            docker.ig-fapi-pep-rs-image is DERIVED from the parent's openig.version by the 'derive-ig-fapi-pep-rs-image'
+            execution below, so it always follows the IG release this component is built against and can never be a
+            mutable tag such as latest.
+        -->
+        <docker.ig-fapi-pep-rs-repo>gcr.io/forgerock-io/ig-fapi-pep-rs/docker-build</docker.ig-fapi-pep-rs-repo>
     </properties>
 
     <dependencies>
@@ -55,6 +60,33 @@
             <version>${project.version}</version>
         </dependency>
     </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>build-helper-maven-plugin</artifactId>
+                <executions>
+                    <!-- IG image tag = openig.version without the build timestamp:
+                         2026.11.0-20261202181235-3cfdb65a... -> <repo>:2026.11.0-3cfdb65a...
+                         failIfNoMatch rejects an openig.version that is not release-qualified (e.g. -SNAPSHOT). -->
+                    <execution>
+                        <id>derive-ig-fapi-pep-rs-image</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>regex-property</goal>
+                        </goals>
+                        <configuration>
+                            <name>docker.ig-fapi-pep-rs-image</name>
+                            <value>${docker.ig-fapi-pep-rs-repo}:${openig.version}</value>
+                            <regex>-\d{14}-</regex>
+                            <replacement>-</replacement>
+                            <failIfNoMatch>true</failIfNoMatch>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
     <profiles>
         <profile>
             <id>docker-build</id>

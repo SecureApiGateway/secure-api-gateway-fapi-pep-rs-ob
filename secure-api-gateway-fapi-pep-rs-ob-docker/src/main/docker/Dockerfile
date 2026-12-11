@@ -18,6 +18,10 @@ FROM ${docker.ig-fapi-pep-rs-image}
 # Switching back to forgerock user, app will run as this
 USER forgerock
 
+# Fail the build (on every target platform) unless the base image really contains the IG release this component targets
+RUN test -f ${INSTALL_DIR}/lib/openig-core-${openig.version}.jar || \
+    { echo "ERROR: base image does not contain IG ${openig.version}; found: $(ls ${INSTALL_DIR}/lib | grep '^openig-core-')" >&2; exit 1; }
+
 # Layer OB-specific dependencies, scripts, routes and audit schemas on top of Core RS.
 # secrets/ and config/ (admin.json, config.json, logback.xml) are already provided by the base image.
 # Remove Core RS routes/services directory before copying OB routes to avoid stale routes.

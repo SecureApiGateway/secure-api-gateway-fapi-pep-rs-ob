@@ -87,14 +87,15 @@ jobs:
             -Ddocker.image.repo=${{ vars.GAR_RELEASE_REPO }}/securebanking \
             -Ddocker.image.name=${IMAGE_NAME} \
             -Ddocker.image.tag=${{ inputs.imageTag }}
-          find target/docker -path '*/tmp/docker-build/Dockerfile' -print
+          printf 'Workspace: %s\nComponent working directory: %s\n' "$GITHUB_WORKSPACE" "$PWD"
+          find "$GITHUB_WORKSPACE" -path '*/tmp/docker-build/Dockerfile' -print
 
       - name: Verify generated base and content check
         working-directory: ${{ env.COMPONENT_NAME }}
         shell: bash
         run: |
           set -euo pipefail
-          DOCKERFILE=$(find target/docker -path '*/tmp/docker-build/Dockerfile' -print -quit)
+          DOCKERFILE=$(find "$GITHUB_WORKSPACE" -path '*/tmp/docker-build/Dockerfile' -print -quit)
           test -n "$DOCKERFILE"
           grep -F "FROM ${EXPECTED_BASE}" "$DOCKERFILE"
           grep -F 'RUN test -f ${INSTALL_DIR}/lib/'"$EXPECTED_CORE_JAR" "$DOCKERFILE"
@@ -114,7 +115,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          DOCKERFILE=$(find target/docker -path '*/tmp/docker-build/Dockerfile' -print -quit)
+          DOCKERFILE=$(find "$GITHUB_WORKSPACE" -path '*/tmp/docker-build/Dockerfile' -print -quit)
           BUILD_CONTEXT=$(dirname "$DOCKERFILE")
           IMAGE="${{ vars.GAR_RELEASE_REPO }}/securebanking/${IMAGE_NAME}:${{ inputs.imageTag }}"
           # No subsequent native docker push: the tag must remain a multi-platform index.

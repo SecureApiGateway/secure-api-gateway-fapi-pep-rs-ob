@@ -1,23 +1,149 @@
-name: Release - Build, Deploy & Create Release
-run-name: "${{ inputs.releaseVersion }}: Release - Build, Deploy & Create Release"
+name: Recover FAPI PEP RS OB 5.4.0 Image Only
+
+run-name: "Recover fapi-pep-rs-ob:${{ inputs.imageTag }}; no Git or Maven release"
+
 on:
   workflow_dispatch:
     inputs:
-      releaseNotes:
-        description: "Release Notes - Issues Included in Release"
-        required: false
-        type: string
-      releaseVersion:
-        description: "The version to be Released (#.#.# | #.#.#-rc#)"
+      imageTag:
+        description: 'Recovery image tag; must be exactly 5.4.0'
         required: true
+        default: 5.4.0
         type: string
+      expectedOldDigest:
+        description: 'Current incorrect-image digest; abort if it changed'
+        required: true
+        default: sha256:d418e6fee276e5ec9e3b6116418ef866f30111b927d30672eec3a300bdfa4b2b
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  COMPONENT_NAME: secure-api-gateway-fapi-pep-rs-ob
+  IMAGE_NAME: fapi-pep-rs-ob
+  GAR_LOCATION: europe-west4-docker.pkg.dev
+  EXPECTED_BASE: gcr.io/forgerock-io/ig-fapi-pep-rs/docker-build:2026.11.0-3cfdb65af8f051ebf183cb8e5ff3be432c7d5966
+  EXPECTED_CORE_JAR: openig-core-2026.11.0-20261202181235-3cfdb65af8f051ebf183cb8e5ff3be432c7d5966.jar
+
 jobs:
-  run_release-template:
-    name: Release - Build, Deploy & Create Release
-    uses: SecureApiGateway/secure-api-gateway-ci/.github/workflows/reusable-release.yml@main
-    secrets: inherit
-    with:
-      componentName: secure-api-gateway-fapi-pep-rs-ob
-      dockerTag: $(echo ${{ github.sha }} | cut -c1-7)
-      releaseNotes: ${{ inputs.releaseNotes }}
-      releaseVersion: ${{ inputs.releaseVersion }}
+  recovery:
+    name: Build and replace image only
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@v4
+        with:
+          repository: SecureApiGateway/secure-api-gateway-ci
+          path: secure-api-gateway-ci
+
+      - name: Checkout fixed recovery source
+        uses: actions/checkout@v4
+        with:
+          repository: SecureApiGateway/secure-api-gateway-fapi-pep-rs-ob
+          path: ${{ env.COMPONENT_NAME }}
+          ref: ${{ github.sha }}
+
+      - name: Validate recovery request
+        run: |
+          test "${{ inputs.imageTag }}" = '5.4.0'
+          test "${{ inputs.expectedOldDigest }}" = 'sha256:d418e6fee276e5ec9e3b6116418ef866f30111b927d30672eec3a300bdfa4b2b'
+          echo 'Recovery only: no release:prepare, tag creation, version bump, Maven deployment, or GitHub release.'
+
+      - name: Authenticate with release Artifact Registry credentials
+        uses: ./secure-api-gateway-ci/.github/actions/authentication
+        with:
+          gcpKey: ${{ secrets.DEV_GAR_KEY }}
+          garLocation: ${{ env.GAR_LOCATION }}
+
+      - name: Set Maven configuration
+        uses: ./secure-api-gateway-ci/.github/actions/set-maven-config
+        with:
+          cache: maven
+          javaArchitecture: x64
+          javaDistribution: zulu
+          javaVersion: 21
+
+      - name: Capture and guard existing image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p recovery-evidence
+          export IMAGE="${{ vars.GAR_RELEASE_REPO }}/securebanking/${IMAGE_NAME}:${{ inputs.imageTag }}"
+          docker buildx imagetools inspect "$IMAGE" | tee recovery-evidence/before-inspect.txt
+          docker buildx imagetools inspect --raw "$IMAGE" > recovery-evidence/before-manifest.json
+          CURRENT_DIGEST=$(docker buildx imagetools inspect "$IMAGE" | grep '^Digest:' | tr -s ' ' | cut -d' ' -f2)
+          test "$CURRENT_DIGEST" = "${{ inputs.expectedOldDigest }}"
+          echo "Verified existing image is the captured incorrect image: $CURRENT_DIGEST"
+
+      - name: Build fixed source without publication
+        working-directory: ${{ env.COMPONENT_NAME }}
+        env:
+          FR_ARTIFACTORY_USER: ${{ secrets.FR_ARTIFACTORY_USER }}
+          FR_ARTIFACTORY_USER_ENCRYPTED_PASSWORD: ${{ secrets.FR_ARTIFACTORY_USER_ENCRYPTED_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mvn -Pdocker-build package \
+            -Ddocker.image.repo=${{ vars.GAR_RELEASE_REPO }}/securebanking \
+            -Ddocker.image.name=${IMAGE_NAME} \
+            -Ddocker.image.tag=${{ inputs.imageTag }}
+          find target/docker -path '*/tmp/docker-build/Dockerfile' -print
+
+      - name: Verify generated base and content check
+        working-directory: ${{ env.COMPONENT_NAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOCKERFILE=$(find target/docker -path '*/tmp/docker-build/Dockerfile' -print -quit)
+          test -n "$DOCKERFILE"
+          grep -F "FROM ${EXPECTED_BASE}" "$DOCKERFILE"
+          grep -F 'RUN test -f ${INSTALL_DIR}/lib/'"$EXPECTED_CORE_JAR" "$DOCKERFILE"
+          if grep -E '^FROM .*:latest(-postcommit)?$' "$DOCKERFILE"; then
+            echo 'Mutable base image found unexpectedly' >&2
+            exit 1
+          fi
+
+      - name: Prepare isolated recovery Buildx builder
+        run: |
+          set -euo pipefail
+          docker buildx create --name recovery-5-4-0 --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Publish only multi-architecture recovery image
+        working-directory: ${{ env.COMPONENT_NAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOCKERFILE=$(find target/docker -path '*/tmp/docker-build/Dockerfile' -print -quit)
+          BUILD_CONTEXT=$(dirname "$DOCKERFILE")
+          IMAGE="${{ vars.GAR_RELEASE_REPO }}/securebanking/${IMAGE_NAME}:${{ inputs.imageTag }}"
+          # No subsequent native docker push: the tag must remain a multi-platform index.
+          docker buildx build --progress=plain \
+            --builder recovery-5-4-0 \
+            --platform linux/amd64,linux/arm64 \
+            --tag "$IMAGE" \
+            --file="$DOCKERFILE" \
+            --push \
+            "$BUILD_CONTEXT"
+
+      - name: Verify registry manifest and platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="${{ vars.GAR_RELEASE_REPO }}/securebanking/${IMAGE_NAME}:${{ inputs.imageTag }}"
+          docker buildx imagetools inspect "$IMAGE" | tee recovery-evidence/after-inspect.txt
+          docker buildx imagetools inspect --raw "$IMAGE" > recovery-evidence/after-manifest.json
+          NEW_DIGEST=$(docker buildx imagetools inspect "$IMAGE" | grep '^Digest:' | tr -s ' ' | cut -d' ' -f2)
+          test "$NEW_DIGEST" != '${{ inputs.expectedOldDigest }}'
+          jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")' recovery-evidence/after-manifest.json >/dev/null
+          jq -e '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")' recovery-evidence/after-manifest.json >/dev/null
+          echo "Verified new multi-architecture image digest: $NEW_DIGEST"
+          echo "Recovery image: $IMAGE"
+          echo "New manifest digest: $NEW_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload manifest evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: fapi-pep-rs-ob-5.4.0-recovery-evidence
+          path: recovery-evidence
+          if-no-files-found: error
